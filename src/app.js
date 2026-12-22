@@ -3,9 +3,10 @@ import cors from "cors";
 import helmet from "helmet";
 import mongoose from "mongoose";
 import redis from "./config/redis.js";
-
+import orderRoutes from "./routes/order.routes.js";
 import authRoutes from "./routes/auth.routes.js";
 import evalRoutes from "./routes/eval.routes.js";
+import paymentRoutes from "./routes/payment.routes.js";
 
 const app = express();
 
@@ -57,7 +58,8 @@ app.get("/health", (req, res) => {
 // API routes
 app.use("/api/auth", authRoutes);
 app.use("/api/eval", evalRoutes);
-
+app.use("/api/orders", orderRoutes);
+app.use("/api/payments", paymentRoutes);
 // 404 handler - always after API routes
 app.use((req, res) => {
   res.status(404).json({

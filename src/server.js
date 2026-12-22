@@ -5,6 +5,8 @@ import Restaurant from "./models/Restaurant.js";
 import app from "./app.js";
 import { connectDB } from "./config/database.js";
 import redis from "./config/redis.js";
+import Order from "./models/Order.js";
+import PaymentEvent from "./models/PaymentEvent.js";
 
 const PORT = process.env.PORT || 5000;
 
@@ -15,6 +17,8 @@ const startServer = async () => {
   User.init(),
   Rider.init(),
   Restaurant.init(),
+  Order.init(),
+  PaymentEvent.init(),
 ]);
 
     await redis.connect();
