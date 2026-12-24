@@ -7,6 +7,7 @@ import orderRoutes from "./routes/order.routes.js";
 import authRoutes from "./routes/auth.routes.js";
 import evalRoutes from "./routes/eval.routes.js";
 import paymentRoutes from "./routes/payment.routes.js";
+import riderRoutes from "./routes/rider.routes.js";
 
 const app = express();
 
@@ -60,6 +61,7 @@ app.use("/api/auth", authRoutes);
 app.use("/api/eval", evalRoutes);
 app.use("/api/orders", orderRoutes);
 app.use("/api/payments", paymentRoutes);
+app.use("/api/riders", riderRoutes);
 // 404 handler - always after API routes
 app.use((req, res) => {
   res.status(404).json({

@@ -1,5 +1,7 @@
 import { z } from "zod";
-
+import {
+  publishTrackingEvent,
+} from "../services/trackingEvents.service.js";
 import {
   verifyWebhookSignature,
 } from "../utils/verifyWebhook.js";
@@ -31,7 +33,21 @@ export async function paymentWebhook(req, res, next) {
 
     const result = await processPayment(event);
 
-    res.status(200).json(result);
+    // Notify tracking clients after successful payment
+    if (!result.duplicate) {
+      await publishTrackingEvent(
+        event.data.order_id,
+        "PAYMENT_UPDATED"
+      ).catch((error) => {
+        console.error(
+          "Payment event failed:",
+          error.message
+        );
+      });
+    }
+
+    return res.status(200).json(result);
+
   } catch (error) {
     next(error);
   }

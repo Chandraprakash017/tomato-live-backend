@@ -1,4 +1,7 @@
 import crypto from "node:crypto";
+import {
+  publishTrackingEvent,
+} from "./trackingEvents.service.js";
 import Order from "../models/Order.js";
 import Restaurant from "../models/Restaurant.js";
 import AppError from "../utils/AppError.js";
@@ -179,8 +182,7 @@ export async function updateOrderStatus(
 ) {
   validateOrderId(orderId);
 
-  return mongoose.connection.transaction(
-    async (session) => {
+  const result = await mongoose.connection.transaction(async (session) => {
       const order = await Order.findById(
         orderId
       ).session(session);
@@ -312,7 +314,15 @@ export async function updateOrderStatus(
         }
       }
 
-      return updatedOrder;
-    }
-  );
+          return updatedOrder;
+  });
+
+  await publishTrackingEvent(
+    orderId,
+    "STATUS_UPDATED"
+  ).catch((error) => {
+    console.error("Status event failed:", error.message);
+  });
+
+  return result;
 }
