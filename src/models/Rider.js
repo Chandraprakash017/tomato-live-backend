@@ -15,6 +15,10 @@ const riderSchema = new mongoose.Schema(
       default: 2,
       min: 1,
     },
+    dispatchVersion: {
+  type: Number,
+  default: 0,
+},
 
     activeOrders: {
       type: Number,

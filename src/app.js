@@ -8,8 +8,18 @@ import authRoutes from "./routes/auth.routes.js";
 import evalRoutes from "./routes/eval.routes.js";
 import paymentRoutes from "./routes/payment.routes.js";
 import riderRoutes from "./routes/rider.routes.js";
+import supportRoutes from "./routes/support.routes.js";
+import swaggerUi from "swagger-ui-express";
+import YAML from "yaml";
+import { readFileSync } from "node:fs";
 
 const app = express();
+const swaggerDocument = YAML.parse(
+  readFileSync(
+    new URL("../docs/openapi.yaml", import.meta.url),
+    "utf8"
+  )
+);
 
 app.use(cors());
 app.use(helmet());
@@ -62,6 +72,18 @@ app.use("/api/eval", evalRoutes);
 app.use("/api/orders", orderRoutes);
 app.use("/api/payments", paymentRoutes);
 app.use("/api/riders", riderRoutes);
+app.use("/api/support", supportRoutes);
+app.use(
+  "/docs",
+  swaggerUi.serve,
+  swaggerUi.setup(swaggerDocument, {
+    customSiteTitle: "Tomato Live API Documentation",
+  })
+);
+
+app.get("/openapi.json", (req, res) => {
+  res.json(swaggerDocument);
+});
 // 404 handler - always after API routes
 app.use((req, res) => {
   res.status(404).json({

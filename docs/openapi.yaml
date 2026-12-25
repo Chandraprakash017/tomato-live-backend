@@ -1,0 +1,463 @@
+openapi: 3.0.3
+
+info:
+  title: Tomato Live Backend API
+  version: 1.0.0
+  description: >
+    Asynchronous food delivery dispatch, rider location
+    tracking, secure payments and AI-powered customer support.
+
+servers:
+  - url: /
+    description: Current server
+
+tags:
+  - name: Health
+  - name: Authentication
+  - name: Orders
+  - name: Riders
+  - name: Payments
+  - name: AI Support
+  - name: Evaluation
+
+security:
+  - bearerAuth: []
+
+paths:
+
+  /health:
+    get:
+      tags: [Health]
+      summary: Check backend health
+      security: []
+      responses:
+        '200':
+          description: Backend is healthy
+        '503':
+          description: Dependency unavailable
+
+  /api/auth/register:
+    post:
+      tags: [Authentication]
+      summary: Register a customer
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, email, password]
+              properties:
+                name:
+                  type: string
+                  example: Demo Customer
+                email:
+                  type: string
+                  example: demo@example.com
+                password:
+                  type: string
+                  format: password
+                  minLength: 8
+      responses:
+        '201':
+          description: Customer registered
+        '400':
+          description: Invalid input
+        '409':
+          description: Email already exists
+
+  /api/auth/login:
+    post:
+      tags: [Authentication]
+      summary: Login and receive JWT
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email:
+                  type: string
+                password:
+                  type: string
+                  format: password
+      responses:
+        '200':
+          description: Login successful
+        '401':
+          description: Invalid credentials
+
+  /api/auth/me:
+    get:
+      tags: [Authentication]
+      summary: Get authenticated user
+      responses:
+        '200':
+          description: User profile
+        '401':
+          description: Unauthorized
+
+  /api/orders:
+    post:
+      tags: [Orders]
+      summary: Create an idempotent order
+      description: Customer role required.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            maxLength: 128
+          example: order-demo-001
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - restaurantId
+                - items
+                - deliveryLocation
+              properties:
+                restaurantId:
+                  type: string
+                items:
+                  type: array
+                  items:
+                    type: object
+                    required: [name, quantity, price]
+                    properties:
+                      name:
+                        type: string
+                        example: Paneer Burger
+                      quantity:
+                        type: integer
+                        example: 2
+                      price:
+                        type: number
+                        example: 120
+                deliveryLocation:
+                  $ref: '#/components/schemas/Location'
+      responses:
+        '201':
+          description: Order created
+        '200':
+          description: Idempotent replay
+        '400':
+          description: Invalid request
+        '401':
+          description: Unauthorized
+        '409':
+          description: Idempotency conflict
+
+  /api/orders/{id}:
+    get:
+      tags: [Orders]
+      summary: Get authorized order details
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: Order details
+        '403':
+          description: Access denied
+        '404':
+          description: Order not found
+
+  /api/orders/{id}/status:
+    post:
+      tags: [Orders]
+      summary: Update order status
+      description: >
+        Legal transitions and role permissions are enforced.
+        Payment is required before restaurant acceptance.
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status:
+                  $ref: '#/components/schemas/OrderStatus'
+      responses:
+        '200':
+          description: Status updated
+        '403':
+          description: Forbidden
+        '409':
+          description: Invalid transition or payment required
+
+  /api/orders/{id}/track:
+    get:
+      tags: [Orders]
+      summary: Stream live order tracking
+      description: >
+        Server-Sent Events containing order status,
+        rider location, distance and estimated delivery time.
+        Use curl -N for continuous streaming.
+        Connection closes after delivery or cancellation.
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: Live SSE stream
+          content:
+            text/event-stream:
+              schema:
+                type: string
+              example: |
+                event: tracking
+                data: {"status":"PICKED_UP","eta_minutes":8}
+        '401':
+          description: Unauthorized
+        '403':
+          description: Access denied
+
+  /api/riders/{id}/location:
+    post:
+      tags: [Riders]
+      summary: Update rider location and heartbeat
+      description: Rider must update their own location.
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Location'
+      responses:
+        '200':
+          description: Location updated
+        '400':
+          description: Invalid coordinates
+        '403':
+          description: Forbidden
+
+  /api/riders/{id}/offers:
+    get:
+      tags: [Riders]
+      summary: List active rider offers
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: Pending unexpired offers
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  offers:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        offer_id:
+                          type: string
+                        order_id:
+                          type: string
+                        distance_km:
+                          type: number
+                        expires_at:
+                          type: string
+                          format: date-time
+        '403':
+          description: Forbidden
+
+  /api/riders/{id}/offers/{offerId}/accept:
+    post:
+      tags: [Riders]
+      summary: Accept a dispatch offer atomically
+      description: >
+        Prevents duplicate assignments and rider capacity
+        violations. Expired offers cannot be accepted.
+      parameters:
+        - $ref: '#/components/parameters/Id'
+        - name: offerId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Offer accepted or idempotent replay
+        '403':
+          description: Forbidden
+        '409':
+          description: Expired offer or assignment conflict
+
+  /api/payments/webhook:
+    post:
+      tags: [Payments]
+      summary: Process signed payment webhook
+      security: []
+      description: >
+        HMAC-SHA256 signature over timestamp.rawBody.
+        Duplicate payment events are processed only once.
+      parameters:
+        - name: X-Signature
+          in: header
+          required: true
+          schema:
+            type: string
+          example: t=1234567890,v1=signature_hex
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id, type, data]
+              properties:
+                id:
+                  type: string
+                  example: evt_demo_001
+                type:
+                  type: string
+                  enum: [payment.succeeded]
+                data:
+                  type: object
+                  required: [order_id, amount]
+                  properties:
+                    order_id:
+                      type: string
+                    amount:
+                      type: number
+                      example: 240
+      responses:
+        '200':
+          description: Payment processed or duplicate event
+        '401':
+          description: Invalid or expired signature
+        '409':
+          description: Payment conflict
+
+  /api/support/ask:
+    post:
+      tags: [AI Support]
+      summary: Ask AI about an authorized order
+      description: >
+        Gemini function calling with verified order,
+        tracking and delay information.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [order_id, question]
+              properties:
+                order_id:
+                  type: string
+                question:
+                  type: string
+                  example: Where is my order?
+                  maxLength: 500
+      responses:
+        '200':
+          description: Grounded AI response
+        '400':
+          description: Invalid input
+        '401':
+          description: Unauthorized
+        '403':
+          description: Access denied
+        '429':
+          description: Rate limit exceeded
+        '503':
+          description: AI service unavailable
+
+  /api/eval/actors:
+    post:
+      tags: [Evaluation]
+      summary: Generate evaluation actors and JWT tokens
+      description: >
+        Available only when ENABLE_EVAL_ACTORS=true.
+        Intended for controlled evaluation environments.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - riders
+                - restaurants
+                - customers
+                - near
+              properties:
+                riders:
+                  type: integer
+                  example: 3
+                restaurants:
+                  type: integer
+                  example: 1
+                customers:
+                  type: integer
+                  example: 2
+                near:
+                  $ref: '#/components/schemas/Location'
+                rider_capacity:
+                  type: integer
+                  example: 2
+      responses:
+        '201':
+          description: Actors and JWT tokens generated
+        '400':
+          description: Invalid input
+        '404':
+          description: Evaluation mode disabled
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  parameters:
+    Id:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        pattern: '^[a-fA-F0-9]{24}$'
+
+  schemas:
+    Location:
+      type: object
+      required: [lat, lng]
+      properties:
+        lat:
+          type: number
+          minimum: -90
+          maximum: 90
+          example: 31.2536
+        lng:
+          type: number
+          minimum: -180
+          maximum: 180
+          example: 75.7054
+
+    OrderStatus:
+      type: string
+      enum:
+        - PLACED
+        - ACCEPTED
+        - READY
+        - PICKED_UP
+        - DELIVERED
+        - CANCELLED

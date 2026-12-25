@@ -1,6 +1,7 @@
 import Order from "../models/Order.js";
 import Rider from "../models/Rider.js";
 import Offer from "../models/Offer.js";
+import mongoose from "mongoose";
 
 import {
   findNearbyRiders,
@@ -22,7 +23,6 @@ const DISPATCH_RADIUS_KM = Number(
 export async function dispatchOrder(orderId) {
   const order = await Order.findById(orderId).lean();
 
-  // 1. Validate order eligibility
   if (
     !order ||
     order.riderId ||
@@ -32,7 +32,7 @@ export async function dispatchOrder(orderId) {
     return { dispatched: false };
   }
 
-  // 2. Check existing pending offer
+  // Check existing pending offer
   const existingOffer = await Offer.findOne({
     orderId,
     status: "PENDING",
@@ -53,14 +53,14 @@ export async function dispatchOrder(orderId) {
     };
   }
 
-  // 3. Find nearby online riders
+  // Find nearby online riders
   const nearbyRiders = await findNearbyRiders(
     order.pickupLocation.lat,
     order.pickupLocation.lng,
     DISPATCH_RADIUS_KM
   );
 
-  // 4. Exclude previously offered riders
+  // Exclude previously attempted riders
   const previousOffers = await Offer.find({
     orderId,
   }).select("riderId").lean();
@@ -76,7 +76,14 @@ export async function dispatchOrder(orderId) {
       !attemptedRiders.has(rider.riderId)
   );
 
-  // 5. Check rider availability and capacity
+  if (!candidates.length) {
+    return {
+      dispatched: false,
+      reason: "NO_AVAILABLE_RIDER",
+    };
+  }
+
+  // Pre-filter riders with active capacity
   const availableRiders = await Rider.find({
     _id: {
       $in: candidates.map(
@@ -97,84 +104,188 @@ export async function dispatchOrder(orderId) {
     )
   );
 
-  // Redis already sorted riders by distance
-  const selectedRider = candidates.find(
+  const eligibleCandidates = candidates.filter(
     (rider) => availableIds.has(rider.riderId)
   );
 
-  // 6. Retry if no rider is available
- if (!selectedRider) {
-  return {
-    dispatched: false,
-    reason: "NO_AVAILABLE_RIDER",
-  };
-}
+  // Check candidates in nearest-first order
+  for (const candidate of eligibleCandidates) {
+    let result;
 
+    try {
+      result = await mongoose.connection.transaction(
+        async (session) => {
+          // Recheck order eligibility
+          const currentOrder = await Order.findOne({
+            _id: orderId,
+            riderId: null,
+            paymentStatus: "PAID",
 
-  // 7. Create offer
-  let offer;
+            status: {
+              $in: ["ACCEPTED", "READY"],
+            },
+          }).session(session);
 
-  try {
-    offer = await Offer.create({
-      orderId,
+          if (!currentOrder) {
+            return { stop: true };
+          }
 
-      riderId: selectedRider.riderId,
+          const pendingOffer = await Offer.findOne({
+            orderId,
+            status: "PENDING",
+          }).session(session);
 
-      distanceKm: selectedRider.distanceKm,
+          if (pendingOffer) {
+            return {
+              existing: true,
+              offer: pendingOffer,
+            };
+          }
 
-      status: "PENDING",
+          // Serialize competing dispatch transactions
+          // through a write to the same rider document.
+          const rider = await Rider.findOneAndUpdate(
+            {
+              _id: candidate.riderId,
+              isAvailable: true,
 
-      expiresAt: new Date(
-        Date.now() + OFFER_TIMEOUT_SECONDS * 1000
-      ),
-    });
-  } catch (error) {
-    if (error.code === 11000) {
-      const pendingOffer = await Offer.findOne({
-        orderId,
-        status: "PENDING",
-      });
+              $expr: {
+                $lt: [
+                  "$activeOrders",
+                  "$capacity",
+                ],
+              },
+            },
+            {
+              $inc: {
+                dispatchVersion: 1,
+              },
+            },
+            {
+              new: true,
+              session,
+            }
+          );
 
-      if (pendingOffer) {
-        await enqueueOfferExpiry(
-          pendingOffer._id,
-          Math.max(
-            0,
-            pendingOffer.expiresAt.getTime() -
-              Date.now()
-          )
-        );
-      } else {
-        await enqueueDispatch(
+          if (!rider) {
+            return { unavailable: true };
+          }
+
+          // Count unexpired pending offers
+          const pendingCount =
+            await Offer.countDocuments({
+              riderId: candidate.riderId,
+              status: "PENDING",
+
+              expiresAt: {
+                $gt: new Date(),
+              },
+            }).session(session);
+
+          const availableCapacity =
+            rider.capacity -
+            rider.activeOrders -
+            pendingCount;
+
+          if (availableCapacity <= 0) {
+            return { unavailable: true };
+          }
+
+          // Create offer inside the transaction
+          const [offer] = await Offer.create(
+            [
+              {
+                orderId,
+
+                riderId: candidate.riderId,
+
+                distanceKm: candidate.distanceKm,
+
+                status: "PENDING",
+
+                expiresAt: new Date(
+                  Date.now() +
+                  OFFER_TIMEOUT_SECONDS * 1000
+                ),
+              },
+            ],
+            { session }
+          );
+
+          return { offer };
+        }
+      );
+    } catch (error) {
+      if (error.code === 11000) {
+        const pending = await Offer.findOne({
           orderId,
-          `conflict-${Date.now()}`,
-          1000
-        );
+          status: "PENDING",
+        });
+
+        if (pending) {
+          await enqueueOfferExpiry(
+            pending._id,
+            Math.max(
+              0,
+              pending.expiresAt.getTime() -
+              Date.now()
+            )
+          );
+
+          return {
+            dispatched: false,
+            reason: "CONCURRENT_OFFER_CONFLICT",
+          };
+        }
+
+        continue;
       }
 
-      return {
-        dispatched: false,
-        reason: "CONCURRENT_OFFER_CONFLICT",
-      };
+      throw error;
     }
 
-    throw error;
+    if (result.stop) {
+      return { dispatched: false };
+    }
+
+    if (result.unavailable) {
+      continue;
+    }
+
+    if (result.offer) {
+      const offer = result.offer;
+
+      // Schedule expiry only after transaction commit
+      await enqueueOfferExpiry(
+        offer._id,
+        Math.max(
+          0,
+          offer.expiresAt.getTime() - Date.now()
+        )
+      );
+
+      if (result.existing) {
+        return {
+          dispatched: false,
+          reason: "OFFER_ALREADY_PENDING",
+        };
+      }
+
+      console.log(
+        `Offer ${offer._id} created for rider ${candidate.riderId}`
+      );
+
+      return {
+        dispatched: true,
+        offerId: offer._id.toString(),
+        riderId: candidate.riderId,
+      };
+    }
   }
 
-  // 8. Schedule offer expiration
-  await enqueueOfferExpiry(
-    offer._id,
-    OFFER_TIMEOUT_SECONDS * 1000
-  );
-
-  console.log(
-    `Offer ${offer._id} created for rider ${selectedRider.riderId}`
-  );
-
   return {
-    dispatched: true,
-    offerId: offer._id.toString(),
-    riderId: selectedRider.riderId,
+    dispatched: false,
+    reason: "NO_AVAILABLE_CAPACITY",
   };
 }
 export async function expireOffer(offerId) {
