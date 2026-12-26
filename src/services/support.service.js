@@ -198,7 +198,10 @@ export async function askSupport(orderId, question, user) {
 
     throw new Error("AI tool execution limit exceeded");
   } catch (error) {
-    console.error("AI support failed:", error.name);
+    console.error("AI support failed:", {
+  name: error.name,
+  status: error.status ?? error.code ?? "UNKNOWN"
+});
 
     throw new AppError(
       "AI support is temporarily unavailable",

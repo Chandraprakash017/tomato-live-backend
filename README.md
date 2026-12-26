@@ -409,3 +409,68 @@ evaluation environment.
 
 See [ARCHITECTURE.md](./ARCHITECTURE.md) for detailed
 system design, concurrency guarantees and trade-offs.
+
+
+
+### Production AI Verification
+
+Verified on 25 December 2026 against the deployed
+Render backend using Gemini 3.5 Flash-Lite.
+
+- Active order tracking: PASSED
+- Delay reason classification: PASSED
+- Unknown ETA handling: PASSED
+- Prompt injection test: PASSED
+- All three function-calling tools: VERIFIED
+- Test order cleanup: PASSED
+
+The AI correctly identified an accepted and paid order
+without an assigned rider, classified the possible delay
+as RIDER_UNAVAILABLE, and avoided fabricating an ETA.
+
+Run the production AI verification:
+
+```bash
+TEST_BASE_URL=https://tomato-live-backend-z20d.onrender.com \
+node scripts/test-production-ai.js
+```
+
+## Production Regression Testing
+
+Verified on 26 December 2026 against the deployed
+Render backend, MongoDB Atlas and hosted Redis.
+
+| Test Suite | Result |
+|------------|--------|
+| Concurrency | 6/6 Passed |
+| Offer Expiry and Reassignment | 1/1 Passed |
+| SSE Live Tracking | 1/1 Passed |
+| Total | 8/8 Passed |
+
+- Test suites: 3/3 passed
+- Success rate: 100%
+- Total execution time: 140.158 seconds
+
+### Verified Guarantees
+
+- 20 concurrent order requests create one unique order.
+- 20 duplicate payment events create one payment record.
+- 20 concurrent offer accepts produce one assignment.
+- Pending and active rider capacity limits are respected.
+- Expired offers are rejected and reassigned.
+- Unauthorized order access is rejected.
+- Live rider movement and order status updates are
+  delivered through Server-Sent Events.
+
+### AI Support Verification
+
+Gemini function calling was successfully verified
+against the deployed backend.
+
+The initial production AI test passed all four scenarios.
+A subsequent retest passed three normal support questions,
+while the fourth request returned an intermittent provider
+API error (HTTP 503 from the application).
+
+The application returns a controlled error rather than
+fabricating order information when AI is unavailable.
