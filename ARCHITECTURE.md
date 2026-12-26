@@ -1,483 +1,302 @@
+# Tomato Live — Architecture and Design Decisions
 
-# Tomato Live – System Architecture
+**Author:** Chandra Prakash
 
-## 1. System Overview
+This document explains how the backend works, why the main technologies were selected, how the system avoids race conditions, and what I would improve for a larger production deployment.
 
-Tomato Live is a modular monolithic backend with
-asynchronous background dispatch processing.
+## 1. System goal
 
-The design targets a food delivery platform handling
-approximately 50,000 orders per day in a city.
+Tomato Live manages food delivery orders, assigns riders safely, streams live tracking information and answers customer questions using real data. The design target is a city handling around 50,000 orders per day. The current implementation is a modular monolith with asynchronous background processing, not a collection of independent microservices.
 
-This is a design target, not a verified production benchmark.
-
-## 2. High-Level Architecture
+## 2. High-level architecture
 
 ```mermaid
 flowchart TD
-    C[Customer]
-    R[Restaurant]
-    D[Rider]
-    P[Payment Provider]
-
-    API[Express REST API]
-    AUTH[JWT Authentication and Validation]
-    OS[Order Service]
-    PS[Payment Service]
-    LS[Location Service]
-    SS[AI Support Service]
-    SSE[SSE Tracking Gateway]
-    DB[(MongoDB Replica Set)]
-    REDIS[(Redis GEO and Pub/Sub)]
-    Q[BullMQ Dispatch Queue]
-    W[Dispatch Worker]
-    REC[Dispatch Recovery]
-    AI[Gemini AI]
-
-    C --> API
-    R --> API
-    D --> API
-    P --> API
-
-    API --> AUTH
-    AUTH --> OS
-    AUTH --> LS
-    AUTH --> SS
-    AUTH --> SSE
-    API --> PS
-
-    OS --> DB
-    PS --> DB
-    LS --> REDIS
-    REC --> DB
-    REC --> Q
-    Q --> W
-    W --> REDIS
-    W --> DB
-    SSE --> REDIS
-    SSE --> DB
-    SS --> DB
-    SS --> REDIS
-    SS --> AI
+ C[Customer / Restaurant / Rider / Evaluator] --> API[Express REST API]
+ C --> SSE[SSE tracking endpoint]
+ API --> AUTH[JWT and request validation]
+ AUTH --> S[Order / Payment / Rider / Support services]
+ S --> DB[(MongoDB Atlas)]
+ S --> R[(Redis GEO and heartbeats)]
+ S --> AI[Gemini function calling]
+ AI --> S
+ S --> Q[BullMQ dispatch queue]
+ REC[Periodic recovery] --> Q
+ REC --> DB
+ Q --> W[Dispatch worker]
+ W --> DB
+ W --> R
+ W --> Q
+ S --> PUB[Redis Pub/Sub]
+ PUB --> SSE
+ SSE --> DB
+ SSE --> R
 ```
 
-## 3. Why a Modular Monolith?
-
-A modular monolith reduces deployment complexity while
-maintaining separation between business domains.
-
-The application contains independent controllers,
-services, models, queues and workers.
-
-The dispatch worker processes background jobs rather
-than executing rider selection inside HTTP requests.
-
-Individual components can later be extracted into
-independently deployed services.
-
-## 4. Database Design
-
-### MongoDB
-
-MongoDB is the durable source of truth for:
-
-| Collection | Responsibility |
+| Component | Responsibility |
 |---|---|
-| Users | Identity and roles |
-| Restaurants | Restaurant profile and pickup location |
-| Riders | Capacity and active order counters |
-| Orders | Order lifecycle and rider assignment |
-| Offers | Dispatch offer lifecycle |
-| PaymentEvents | Processed payment events |
+| Express API | Receives requests, checks identity and validates input |
+| Services | Apply business rules and coordinate storage |
+| MongoDB | Durable source of truth for orders, payments, riders and offers |
+| Redis | Fast location lookup, online presence and event distribution |
+| BullMQ worker | Finds riders and handles expiring offers outside HTTP requests |
+| Recovery service | Periodically finds eligible orders that still need dispatch |
+| SSE endpoint | Sends current order and location updates to customers |
+| Gemini | Produces natural-language answers from authorized server-side tools |
 
-### Important Indexes
+### Why a modular monolith?
 
-Orders:
+For this assignment, a single deployable application is easier to develop, test and operate. Controllers, services, models and workers still have separate responsibilities. If traffic grows, the worker and SSE gateway can be separated without rewriting all business logic.
 
-- Unique customerId and idempotencyKey combination.
-- Customer and creation time.
-- Restaurant and order status.
-- Rider and order status.
-- Status and creation time.
-- Rider, payment status, status and update time.
-
-Offers:
-
-- Partial unique orderId index for PENDING offers.
-- Unique orderId and riderId combination.
-- Rider, status and expiration time.
-- Status and expiration time.
-
-PaymentEvents:
-
-- Unique eventId.
-
-These indexes support efficient lookups and enforce
-important uniqueness constraints.
-
-## 5. Order Idempotency
+## 3. Data model
 
 ```mermaid
-flowchart TD
-    A[Create order request] --> B[Validate idempotency key]
-    B --> C[Calculate request payload hash]
-    C --> D{Existing customer and key?}
-    D -->|No| E[Create order]
-    D -->|Yes| F{Same request hash?}
-    F -->|Yes| G[Return existing order]
-    F -->|No| H[409 Conflict]
-    E --> I[Unique database index]
-    I --> J[Return order]
+erDiagram
+ USER ||--o{ ORDER : places
+ USER ||--o| RESTAURANT : owns_profile
+ USER ||--o| RIDER : owns_profile
+ RESTAURANT ||--o{ ORDER : prepares
+ RIDER o|--o{ ORDER : assigned_to
+ ORDER ||--o{ OFFER : receives
+ RIDER ||--o{ OFFER : receives
+ ORDER ||--o{ PAYMENT_EVENT : records
 ```
 
-A unique compound index prevents concurrent requests
-from creating duplicate orders.
+| Collection | Important fields |
+|---|---|
+| users | name, email, passwordHash, role |
+| restaurants | userId, name, pickup location |
+| riders | userId, capacity, activeOrders, isAvailable, dispatchVersion |
+| orders | customerId, restaurantId, riderId, items, total, status, paymentStatus, pickupLocation, deliveryLocation, idempotencyKey, requestHash, statusHistory |
+| offers | orderId, riderId, status, distanceKm, expiresAt, acceptedAt |
+| paymentevents | eventId, orderId, type, amount, payloadHash, processedAt |
 
-If concurrent insertion causes a duplicate-key error,
-the service reads the existing order and compares its
-request hash.
+MongoDB stores permanent business records. Rider location is stored in Redis because it changes frequently and needs fast geographic queries.
 
-The same key with a different payload returns a conflict.
+### Important indexes
 
-## 6. Order State Machine
+- Unique user email prevents duplicate accounts.
+- Unique customerId + idempotencyKey prevents duplicate order creation for the same customer.
+- Unique payment eventId prevents duplicate processing of the same event.
+- Partial unique orderId index on pending offers prevents multiple simultaneous pending offers for one order.
+- Unique orderId + riderId prevents offering the same order to the same rider again.
+- Rider/status, restaurant/status and order recovery indexes help common queries.
+- Offer rider/status/expiry and status/expiry indexes support polling and expiry processing.
 
-Valid transitions:
+## 4. Authentication and authorization
 
-- PLACED to ACCEPTED or CANCELLED
-- ACCEPTED to READY or CANCELLED
-- READY to PICKED_UP
-- PICKED_UP to DELIVERED
+A user logs in with an email and password. Passwords are stored as bcrypt hashes. A successful login returns a signed JWT containing the user ID and role. Middleware verifies the token and loads the user. Services then check whether that user is allowed to access or change the requested resource.
 
-DELIVERED and CANCELLED are terminal states.
+For example, a customer cannot read another customer's order, and a rider cannot update another rider's location. The evaluation actor endpoint is gated by an environment flag. Public registration creates customers, not administrators.
 
-Role permissions and order ownership are checked
-before performing status transitions.
+## 5. Order lifecycle and idempotency
 
-Payment must be completed before restaurant acceptance.
+```mermaid
+stateDiagram-v2
+ [*] --> PLACED
+ PLACED --> ACCEPTED: Payment verified
+ ACCEPTED --> READY
+ READY --> PICKED_UP
+ PICKED_UP --> DELIVERED
+ PLACED --> CANCELLED
+ ACCEPTED --> CANCELLED
+ DELIVERED --> [*]
+ CANCELLED --> [*]
+```
 
-## 7. Asynchronous Dispatch
+Payment status is separate from delivery status. A restaurant cannot accept an unpaid order. The service checks the allowed transition, actor role and ownership, then uses a conditional update inside a transaction. A stale or invalid transition is rejected. Completing or cancelling an assigned order releases the rider's active capacity in the same transaction.
+
+### What happens when a customer clicks Order twice?
+
+The customer sends an `Idempotency-Key`. The server stores that key together with a hash of the validated request. If the same key and same request arrive again, it returns the existing order. If the key is reused for a different request, it returns a conflict. The unique MongoDB index is the final protection when multiple requests arrive at the same time.
+
+## 6. Payment webhook
+
+The payment provider sends a signed event. The server checks the HMAC-SHA256 signature using the raw request body and verifies that the timestamp is within five minutes. It validates the event and checks that the amount matches the order total. A MongoDB transaction records the unique event and updates payment status together.
+
+If the provider sends the same event 20 times, only one payment record should be created. If an event ID is reused with different content, the request is rejected. The webhook is authenticated by its signature rather than a customer JWT.
+
+## 7. Rider location and presence
+
+Riders send latitude and longitude approximately every five seconds. The service updates two Redis structures:
+
+| Redis structure | Purpose |
+|---|---|
+| `riders:geo` | Geographic coordinates for nearby-rider search |
+| `riders:heartbeat` | Last location update time for each rider |
+
+The dispatch worker uses Redis GEOSEARCH around the restaurant, with a default radius of 5 km, and sorts candidates by distance. It filters out riders whose last heartbeat is at least 60 seconds old. MongoDB is then used to check availability and capacity.
+
+This avoids scanning every rider or writing every GPS ping to MongoDB. Redis is a fast, temporary location store; MongoDB remains authoritative for assignment.
+
+## 8. Asynchronous dispatch
+
+Dispatch is not performed inside the order HTTP request. A periodic recovery service identifies paid, accepted or ready orders without a rider and schedules work through BullMQ. The worker handles dispatch jobs and delayed offer-expiry jobs.
 
 ```mermaid
 sequenceDiagram
-    participant R as Restaurant
-    participant API as Order API
-    participant DB as MongoDB
-    participant REC as Recovery Scheduler
-    participant Q as BullMQ
-    participant W as Dispatch Worker
-    participant G as Redis GEO
-    participant D as Rider
-
-    R->>API: Accept paid order
-    API->>DB: Persist order status
-    API-->>R: HTTP response
-    REC->>DB: Find eligible unassigned orders
-    REC->>Q: Enqueue dispatch job
-    Q->>W: Process dispatch job
-    W->>G: Find nearby online riders
-    W->>DB: Check rider capacity
-    W->>DB: Create pending offer
-    D->>API: Fetch pending offers
-    D->>API: Accept offer
-    API->>DB: Atomic assignment transaction
-    API-->>D: Assignment successful
+ participant R as Restaurant
+ participant A as API
+ participant D as MongoDB
+ participant Q as BullMQ
+ participant W as Worker
+ participant G as Redis GEO
+ participant B as Rider
+ R->>A: Accept paid order
+ A->>D: Save ACCEPTED status
+ Note over D,Q: Recovery schedules eligible orders
+ Q->>W: Dispatch job
+ W->>G: Find nearby online riders
+ W->>D: Reserve pending offer transactionally
+ W->>Q: Schedule expiry job
+ B->>A: Poll pending offers
+ alt Accept before expiry
+ B->>A: Accept offer
+ A->>D: Transaction: offer + order + rider capacity
+ A-->>B: Assignment confirmed
+ else No acceptance
+ Q->>W: Expiry job
+ W->>D: Mark offer EXPIRED
+ W->>Q: Schedule next dispatch
+ end
 ```
 
-### Rider Selection
+The worker excludes riders already offered that order, checks availability, and creates a pending offer with a default 30-second expiry. The rider discovers offers through the polling API. If no eligible rider is available, recovery can try again later. BullMQ provides background retries and delayed jobs; MongoDB checks remain necessary because jobs can be retried or processed more than once.
 
-1. Find riders within the configured dispatch radius.
-2. Sort candidates by geographic distance.
-3. Exclude offline riders.
-4. Exclude unavailable riders.
-5. Exclude riders at full capacity.
-6. Exclude riders already offered the same order.
-7. Create a pending offer for the nearest eligible rider.
+## 9. Concurrency and capacity — the most important part
 
-The default search radius is 5 kilometres.
+A race condition occurs when multiple requests try to change the same data at the same time. For example, two accept requests may both see an unassigned order before either has saved its change.
 
-### Offer Expiration
+### Preventing duplicate offers and overbooking
 
-Offers expire after 30 seconds.
+Checking only `activeOrders` is not enough. A rider with capacity 2 and zero active orders could receive many pending offers before accepting any of them.
 
-A delayed BullMQ job changes the offer status to EXPIRED
-and enqueues another dispatch attempt.
+The dispatch service uses a MongoDB transaction and updates the rider's `dispatchVersion` to create a write conflict between competing reservation transactions. It counts unexpired pending offers and checks:
 
-The next attempt excludes previously offered riders.
+```text
+available capacity = capacity - activeOrders - unexpired pending offers
+```
 
-Late acceptance is rejected even if the expiration
-worker has not yet updated the offer status.
+An offer is created only when available capacity is positive. The partial unique index also protects against multiple pending offers for the same order. Competing transactions are retried or rejected as appropriate.
 
-## 8. Concurrency and Atomic Assignment
+### Accepting an offer safely
 
-Offer acceptance uses a MongoDB transaction.
+The acceptance transaction checks that the offer belongs to the rider, is pending and has not expired; that the rider is online; and that the order is paid, eligible and still unassigned. It then conditionally changes the offer to ACCEPTED, assigns the order and increments the rider's active order count only if capacity remains. If a required write fails, the transaction is rolled back.
 
-The transaction performs three conditional updates:
+A repeated acceptance of the same already accepted offer can return the existing successful assignment. It must not increment capacity again. A late acceptance is rejected even if the delayed expiry worker has not yet executed.
 
-1. Change an unexpired PENDING offer to ACCEPTED.
-2. Assign the rider only if the order is still unassigned
-   and eligible for dispatch.
-3. Increment the rider's active order count only when
-   activeOrders is less than capacity.
+### Practical example
 
-If any operation fails, the transaction is rolled back.
+Rider A has capacity 1. Orders X and Y both need a rider. Only one pending offer can reserve Rider A's slot. After X is accepted, activeOrders becomes 1 and Y must wait. Once X is delivered or validly cancelled, the slot is released and Y can be offered. This behavior was verified in the production concurrency suite.
 
-This prevents partial assignment and protects against
-concurrent capacity violations.
+## 10. Live tracking and ETA
 
-Duplicate acceptance of an already accepted offer
-returns an idempotent response when appropriate.
-
-### Why Redis Locks Are Not Required for Correctness
-
-Redis is used for location discovery and queue processing.
-
-The durable assignment invariants are enforced through
-MongoDB conditional updates, unique indexes and
-transactions.
-
-This avoids depending on an expiring distributed lock
-for assignment correctness.
-
-### Capacity Release
-
-Delivery and allowed cancellation transitions release
-the rider's active order slot in the same transaction
-as the order status update.
-
-## 9. Rider Location Architecture
-
-Redis stores frequently changing rider coordinates.
-
-Data structures:
-
-- GEO sorted set: riders:geo
-- Heartbeat sorted set: riders:heartbeat
-
-Riders send location updates approximately every 5 seconds.
-
-The latest heartbeat determines whether a rider is online.
-
-A rider without a heartbeat for 60 seconds is considered
-offline.
-
-GEOSEARCH finds nearby riders without scanning the
-entire MongoDB rider collection.
-
-Redis MULTI groups location and heartbeat updates.
-
-## 10. Live Tracking
-
-Server-Sent Events provide one-way server-to-client
-streaming.
+SSE is a long-lived HTTP response that sends updates from the server to the customer. It is simpler than WebSockets for this one-way communication requirement.
 
 ```mermaid
 flowchart LR
-    A[Rider Location API] --> B[Redis Pub/Sub]
-    C[Order Status Update] --> B
-    D[Rider Assignment] --> B
-    B --> E[SSE Gateway]
-    E --> F[Customer]
-    G[(MongoDB)] --> E
-    H[(Redis GEO)] --> E
+ A[Rider location or order status change] --> B[Redis Pub/Sub]
+ B --> C[SSE handler]
+ D[(MongoDB order)] --> C
+ E[(Redis location)] --> C
+ C --> F[Customer tracking stream]
 ```
 
-The tracking gateway:
+The handler checks order access, sends an initial snapshot, subscribes to relevant order and rider events, and periodically refreshes the snapshot as a fallback. It sends heartbeat messages to keep the stream active and cleans up on disconnect or terminal status.
 
-- Validates JWT and order ownership.
-- Sends an initial tracking snapshot.
-- Subscribes to relevant order and rider events.
-- Refreshes the snapshot when events arrive.
-- Uses periodic refresh as a fallback.
-- Sends heartbeat comments to maintain connections.
-- Releases resources when clients disconnect.
-- Closes terminal order streams.
+ETA uses the Haversine formula for straight-line distance, a route multiplier of 1.3, and an assumed average speed of 25 km/h. Before pickup, the estimate includes the distance to the restaurant and then to the customer, plus a small preparation allowance when applicable. After pickup it uses the remaining delivery distance. If no usable rider location exists, ETA is unavailable. Delivered orders return zero remaining distance and ETA.
 
-### Why SSE Instead of WebSocket?
+This is a simple estimate, not road navigation or live traffic prediction.
 
-Customers mainly receive updates rather than send
-continuous messages.
+## 11. AI customer support
 
-SSE provides a simpler HTTP-based solution for this
-one-way communication requirement.
+The AI endpoint accepts an order ID and a question. The backend first checks that the caller is allowed to access the order. It prepares trusted order, tracking and offer information, then exposes three tools to Gemini:
 
-### ETA Calculation
-
-The system uses the Haversine formula to calculate
-approximate geographic distance.
-
-Estimated travel time assumes an average speed of
-25 km/h and a road-distance multiplier of 1.3.
-
-Before pickup, ETA includes travel to the restaurant,
-travel to the customer and an approximate preparation
-buffer when applicable.
-
-After pickup, ETA uses the remaining distance to the
-customer.
-
-ETA is an estimate, not a guaranteed arrival time.
-
-## 11. Payment Security
-
-Payment webhooks use HMAC-SHA256 verification over
-the timestamp and original raw request body.
-
-Security checks include:
-
-- Signature format validation.
-- Constant-time signature comparison.
-- Five-minute timestamp tolerance.
-- Order existence validation.
-- Payment amount validation.
-- Duplicate event detection.
-
-Payment event creation and order payment status updates
-occur within a MongoDB transaction.
-
-The eventId unique index prevents duplicate processing.
-
-## 12. AI Support Architecture
+| Tool | Information returned |
+|---|---|
+| `get_order_details` | Current order and payment status, assignment and relevant timestamps |
+| `get_live_tracking` | Rider presence/location, distance and ETA when available |
+| `get_delay_reason` | Rule-based possible delay classification |
 
 ```mermaid
-flowchart TD
-    A[Customer Question] --> B[JWT and Ownership Check]
-    B --> C[Gemini AI]
-    C --> D{Function Call}
-    D --> E[Get Order Details]
-    D --> F[Get Live Tracking]
-    D --> G[Get Delay Reason]
-    E --> H[Verified Tool Response]
-    F --> H
-    G --> H
-    H --> C
-    C --> I[Grounded Customer Response]
+sequenceDiagram
+ participant C as Customer
+ participant S as Support service
+ participant M as Gemini
+ participant T as Authorized data tools
+ C->>S: Where is my order?
+ S->>S: Verify ownership and prepare evidence
+ S->>M: Question and tool definitions
+ M->>S: Request tool call
+ S->>T: Execute authorized tool
+ T-->>S: Verified order information
+ S->>M: Tool result
+ M-->>S: Grounded answer
+ S-->>C: Answer, tools used and evidence
 ```
 
-The AI service exposes restricted backend functions:
+The model must call tools before producing an answer. Tool execution is controlled by the server, not by arbitrary model-generated database queries. The system instruction tells Gemini not to invent order status or guarantee an ETA. A bounded tool-calling loop prevents indefinite iterations.
 
-- get_order_details
-- get_live_tracking
-- get_delay_reason
+Possible delay classifications include PAYMENT_PENDING, RESTAURANT_DELAY, RIDER_UNAVAILABLE, AWAITING_RIDER_ACCEPTANCE, OFFER_TIMEOUT, RIDER_OFFLINE, DELIVERY_DELAY, NONE and UNKNOWN. These are heuristic classifications, not proof of the actual cause. The current support endpoint has per-user rate limiting. External AI errors return a controlled HTTP 503; the latest production test passed all four scenarios after an earlier intermittent provider failure.
 
-Functions operate only on the authorized order.
+## 12. Reliability and failure handling
 
-The model cannot directly query MongoDB or select
-another customer's order ID.
-
-The system instructs Gemini to use verified data,
-avoid invented ETAs and acknowledge missing information.
-
-Tool execution rounds are limited.
-
-AI support is rate limited to reduce abuse and cost.
-
-Delay classification is heuristic and does not establish
-a guaranteed operational cause.
-
-## 13. Failure Handling
-
-| Failure | Handling |
+| Failure | Current handling |
 |---|---|
-| Duplicate order request | Unique index and idempotent replay |
+| Repeated order request | Idempotency key, request hash and unique index |
 | Duplicate payment event | Unique event ID and transaction |
-| Rider acceptance race | Conditional updates and transaction |
-| Offer timeout | Delayed job and reassignment |
-| Rider offline | Heartbeat filtering |
-| Worker failure | BullMQ retry with backoff |
-| Missed dispatch enqueue | Periodic recovery scan |
-| Missed tracking event | Periodic snapshot refresh |
-| Client disconnect | SSE cleanup |
-| Gemini unavailable | Structured HTTP 503 response |
+| Simultaneous offer accepts | Conditional writes and transaction rollback |
+| Rider stops sending location | Heartbeat filter marks rider offline |
+| Rider ignores offer | Delayed expiry and next dispatch attempt |
+| Dispatch job missed or interrupted | Periodic recovery of eligible orders |
+| Tracking event missed | Periodic snapshot refresh |
+| Customer disconnects | SSE subscription cleanup |
+| Gemini unavailable | Controlled error; no invented successful response |
+| Server shutdown | Stop recovery/worker, close queue and database connections |
 
-Recovery polling reduces the risk of missed dispatch
-jobs but is not equivalent to a transactional outbox.
+The queue and database are separate systems. Recovery reduces the risk of missed jobs but does not provide a formal exactly-once delivery guarantee. Assignment consistency is enforced by the database.
 
-## 14. Scalability Analysis
+## 13. Scaling toward 50,000 orders per day
 
-Target workload:
+50,000 orders per day is about 0.58 orders per second on average. Peak traffic can be much higher. Location updates may dominate the workload: 100 riders sending a ping every five seconds produce around 20 updates per second; 10,000 riders would produce around 2,000 per second.
 
-- 50,000 orders per day.
-- Approximately 0.58 orders per second on daily average.
-- Significantly higher traffic during meal-time peaks.
+The current design separates fast location updates from durable order writes, uses indexed geographic lookup, and moves dispatch into a queue. For a larger deployment I would separate API and worker processes, scale workers based on queue depth, use shared SSE fan-out, partition geographic workloads, add monitoring and run sustained peak-load tests. I would also add a transactional outbox and improve recovery pagination.
 
-For 100 riders sending a ping every 5 seconds,
-the system receives approximately 20 location updates
-per second.
+### Measured evidence
 
-For 10,000 riders, this becomes approximately
-2,000 location updates per second.
+| Test | Result |
+|---|---|
+| Local integration tests | 8/8 passed |
+| Production integration tests | 8/8 passed, 140.158 seconds |
+| Local simulator | 200 orders assigned across 100 riders |
+| Average / P95 dispatch latency | 6.83s / 8.17s |
+| Local simulation duration | 15.16s |
+| Duplicate assignments / capacity violations | 0 / 0 |
+| Latest production AI retest | 4/4 passed |
 
-These are workload estimates, not measured throughput.
+The local simulation verifies a finite assignment workload, not sustained production throughput or 50,000 completed deliveries per day.
 
-### Scaling Strategy
+## 14. Trade-offs and future improvements
 
-- Horizontally scale stateless REST API instances.
-- Run dispatch workers independently.
-- Increase worker concurrency after load testing.
-- Use managed MongoDB replica sets.
-- Partition location and dispatch data by city or zone.
-- Use shared Redis-backed rate limiting.
-- Share Redis Pub/Sub subscriptions across SSE clients.
-- Add load balancing and monitoring.
-- Introduce transactional outbox processing.
-- Implement queue backpressure and recovery pagination.
+| Current decision | Benefit | Limitation / next improvement |
+|---|---|---|
+| Modular monolith | Simple deployment and debugging | Separate worker and tracking services when needed |
+| MongoDB transactions | Consistent multi-document writes | Transaction contention under heavy load; measure and tune |
+| Redis GEO | Fast nearby-rider search | Straight-line distance; use route and traffic data |
+| Pending offer reservation | Avoids flooding rider capacity | Stale offers can temporarily reserve slots; improve cleanup |
+| One offer per order/rider pair | Avoids repeatedly bothering the same rider | May strand orders; add bounded re-offer policy |
+| Periodic dispatch recovery | Repairs missed scheduling | Backlog fairness and cross-system atomicity need improvement |
+| SSE per client | Easy live updates | Connection overhead; shared fan-out and shutdown handling |
+| Gemini function calling | Natural-language grounded support | External quota and availability; retry/circuit breaker/fallback |
+| Client-supplied item prices | Simplifies evaluation | Real system needs authoritative menu prices and payment integration |
+| Capacity-based multiple orders | Supports more than one active order | Does not optimize combined routes or surge scoring |
 
-## 15. Verified Engineering Tests
+## 15. Deployment
 
-Eight automated tests passed across three local runs.
+The Express application and background worker run on Render. MongoDB Atlas stores durable data in the dedicated `tomato_live` database. Hosted Redis supports location, queue and tracking operations. Environment variables configure connections, JWT signing, evaluation access and Gemini. No real credentials belong in the repository.
 
-Concurrency suite:
-- Six tests passed in 7.301 seconds.
+The health endpoint checks MongoDB and Redis connectivity. It does not independently guarantee AI availability or future hosting uptime. Hosting plan limits, cold starts, database capacity and provider quota must be monitored during evaluation.
 
-Offer expiry:
-- One test passed in 34.145 seconds.
+## 16. Summary
 
-Live SSE tracking:
-- One test passed in 2.26 seconds.
-
-Verified scenarios include duplicate order creation,
-payment replay, simultaneous offer acceptance,
-capacity enforcement, late offer rejection,
-automatic reassignment and live tracking.
-
-The 200-order and 100-rider simulator is implemented.
-Measured load test results are pending.
-
-## 16. Trade-offs and Limitations
-
-- Modular monolith simplifies development and deployment
-  but provides less independent scaling than microservices.
-- Recovery polling is simpler than a transactional outbox
-  but adds database load and dispatch latency.
-- MongoDB transactions prioritize correctness at the cost
-  of additional coordination overhead.
-- Geographic nearest-rider selection does not optimize
-  complete delivery routes or batching.
-- Previously attempted riders are permanently excluded
-  for an individual order, which can prevent reassignment
-  when all eligible riders have already been attempted.
-- SSE subscriptions currently consume one Redis connection
-  per active stream.
-- ETA does not account for live traffic.
-- Customer-supplied prices are unsuitable for production.
-- Refund processing and payment reconciliation are not
-  implemented.
-- AI answers depend on external model availability and
-  are not guaranteed to be free of hallucinations.
-- The recovery scan has a bounded batch size.
-- Production-scale throughput and high availability
-  require additional benchmarking.
-
-## 17. Future Improvements
-
-- Route-aware order batching.
-- Surge-aware rider selection.
-- City-based dispatch partitioning.
-- Transactional outbox.
-- Trusted restaurant menu pricing.
-- Production monitoring and alerting.
-- Shared rate limiting.
-- Improved retry and reassignment policies.
-- Payment refund and reconciliation workflows.
-- Traffic-aware ETA calculation.
-```
+The main design principle is to keep MongoDB as the source of truth, Redis as the fast location and event layer, BullMQ as the background work layer, and Gemini as a controlled interface to verified information. The most important correctness rules are enforced by unique indexes, transactions and conditional writes rather than relying on request timing or the AI model.
